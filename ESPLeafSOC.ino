@@ -70,6 +70,12 @@
 //
 // Rotation: 4-way (0/90/180/270) now supported in setup - see
 // displayRotation (stored in NVS as degrees) and the web portal select.
+//
+// Captive portal: DNSServer now catches all DNS queries in AP mode and
+// redirects to our own IP, with the standard OS probe URLs (Android/
+// iOS/macOS/Windows/Firefox) redirected too - this is what triggers the
+// automatic "Sign in to network" popup, so the portal is reachable
+// without relying on mDNS (which is unreliable on Android in particular).
 
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
@@ -80,6 +86,7 @@
 #include <ESPmDNS.h>
 #include <FastLED.h>
 #include "driver/twai.h"
+#include <DNSServer.h>
 
 // ------------------------------------------------------------
 // Version
@@ -128,6 +135,16 @@
 
 LGFX gfx;
 
+// Off-screen composition buffer - the whole gauge is drawn here, then
+// pushed to the panel in one transfer. Drawing (fillScreen + 20 arc
+// segments + text) direct to the panel over SPI was visible as a black
+// flash on every redraw; compositing first avoids the panel ever
+// showing an intermediate/blank frame. 240x240 @ 16-bit = 115200 bytes,
+// comfortably within a plain ESP32's internal SRAM even with WiFi/
+// AsyncWebServer running - no PSRAM required for this.
+static LGFX_Sprite canvas(&gfx);
+bool canvasReady = false;   // true once canvas.createSprite() succeeds - see drawGauge()
+
 // ------------------------------------------------------------
 // LED (unchanged - CAN status indicator, separate to the display)
 // ------------------------------------------------------------
@@ -142,6 +159,7 @@ unsigned long savedFlashStart = 0;
 // ------------------------------------------------------------
 uint16_t rawGids     = 0;
 uint16_t rawGids2    = 0;
+uint16_t rawSoc2     = 0;
 uint16_t rawSoc      = 0;
 uint8_t  rawSoh      = 0;
 float    SocPct      = 0.0F;
@@ -167,6 +185,11 @@ bool     displayNeedsUpdate = false;
 // Web server
 // ------------------------------------------------------------
 AsyncWebServer server(80);
+DNSServer dnsServer;   // catches all DNS queries in AP mode and redirects
+                       // them to our own IP - see initWifi(). This is what
+                       // triggers the OS's automatic "Sign in to network"
+                       // captive-portal popup, so the portal is reachable
+                       // even when mDNS doesn't resolve (notably Android).
 bool wifiActive = false;
 unsigned long wifiStartTime = 0;
 
@@ -225,7 +248,7 @@ void stopWifi();
 void processCanMessage(uint32_t id, uint8_t* data);
 void updateDisplay();
 void drawGauge();
-void drawRangeIcon(int cx, int cy, uint32_t color);
+void drawRangeIcon(lgfx::LovyanGFX& d, int cx, int cy, uint32_t color);
 void updateLed();
 
 // ============================================================
@@ -247,7 +270,17 @@ void setup() {
 
   gfx.init();
   gfx.setRotation(displayRotation / 90);   // LovyanGFX: 0=0,1=90,2=180,3=270 deg
-  gfx.setBrightness(brightness);
+
+  canvas.setColorDepth(16);
+  canvasReady = (canvas.createSprite(240, 240) != nullptr);
+  if (!canvasReady) {
+    Serial.println("WARNING: canvas.createSprite() failed - low heap? "
+                    "Falling back to direct-to-panel drawing (flickery "
+                    "but functional) instead of risking a crash.");
+  }
+  gfx.setBrightness(0);           // backlight OFF until content is drawn -
+                                  // avoids a garbage/blank-frame flash on
+                                  // cold power-up
   gfx.fillScreen(TFT_BLACK);
 
   // Splash screen - small font, several short lines so nothing gets
@@ -267,10 +300,32 @@ void setup() {
   gfx.drawString("github.com/Mozzie-AU", GAUGE_CX, splashY); splashY += splashStep;
   gfx.drawString("/ESPLeafSOC", GAUGE_CX, splashY);
 
+  gfx.setBrightness(brightness);  // content is ready - backlight on now
+  unsigned long splashStart = millis();
+
   initWifi();
   initCAN();
 
-  delay(1000);
+  // Hold the splash for a fixed minimum, regardless of how long WiFi/mDNS
+  // and CAN setup above actually took (those can vary run to run, which
+  // previously made total splash time inconsistent - see project notes).
+  #define SPLASH_MIN_MS 1800
+  unsigned long splashElapsed = millis() - splashStart;
+  if (splashElapsed < SPLASH_MIN_MS) {
+    delay(SPLASH_MIN_MS - splashElapsed);
+  }
+
+  // Always draw the gauge once here, regardless of whether any CAN
+  // message has arrived yet. Without this, the splash could be stuck on
+  // screen indefinitely if CAN data is slow to start (or absent) - the
+  // main loop only redraws when rawGids/rawSoc actually change from
+  // their initial 0, so it would otherwise never take over from the
+  // splash at all. This draws the "waiting for data" placeholder state
+  // (dash bars, --%, neutral grey) if nothing has arrived yet, or the
+  // first real reading if it has.
+  updateDisplay();
+  rawGids2 = rawGids;
+  rawSoc2  = rawSoc;
 }
 
 // ============================================================
@@ -278,6 +333,7 @@ void setup() {
 // ============================================================
 void loop() {
   if (wifiActive) {
+    dnsServer.processNextRequest();
     if (WiFi.softAPgetStationNum() > 0) {
       wifiStartTime = millis();
     } else if (millis() - wifiStartTime > WIFI_PORTAL_TIMEOUT_S * 1000UL) {
@@ -292,10 +348,11 @@ void loop() {
     }
   }
 
-  if (rawGids != rawGids2 || displayNeedsUpdate) {
+  if (rawGids != rawGids2 || rawSoc != rawSoc2 || displayNeedsUpdate) {
     displayNeedsUpdate = false;
     updateDisplay();
     rawGids2 = rawGids;
+    rawSoc2  = rawSoc;
   }
 
   updateLed();
@@ -391,32 +448,41 @@ void updateDisplay() {
 // the physical panel, tweak ICON_* below once it's visible on hardware.
 #define ICON_W 24
 #define ICON_H 31
-void drawRangeIcon(int cx, int cy, uint32_t color) {
+void drawRangeIcon(lgfx::LovyanGFX& d, int cx, int cy, uint32_t color) {
   int left = cx - ICON_W / 2;
   int top  = cy - ICON_H / 2;
 
   // Pump cabinet body
-  gfx.drawRoundRect(left, top + 7, 14, 24, 2, color);
+  d.drawRoundRect(left, top + 7, 14, 24, 2, color);
   // Little "screen" on the cabinet
-  gfx.drawRect(left + 2, top + 11, 10, 6, color);
+  d.drawRect(left + 2, top + 11, 10, 6, color);
   // Pump head / top cap
-  gfx.fillRect(left + 1, top + 4, 12, 4, color);
+  d.fillRect(left + 1, top + 4, 12, 4, color);
   // Hose from the head, out and down to a nozzle
-  gfx.drawLine(left + 13, top + 5, left + 22, top + 12, color);
-  gfx.drawLine(left + 22, top + 12, left + 22, top + 24, color);
+  d.drawLine(left + 13, top + 5, left + 22, top + 12, color);
+  d.drawLine(left + 22, top + 12, left + 22, top + 24, color);
   // Nozzle
-  gfx.fillTriangle(left + 18, top + 24, left + 25, top + 24, left + 22, top + 30, color);
+  d.fillTriangle(left + 18, top + 24, left + 25, top + 24, left + 22, top + 30, color);
 }
 
 void drawGauge() {
-  gfx.startWrite();
-  gfx.fillScreen(TFT_BLACK);
+  // Fall back to drawing straight to the panel if the sprite failed to
+  // allocate (e.g. low heap) - keeps the display working (with the
+  // original flicker) instead of risking a crash on a null sprite buffer.
+  lgfx::LovyanGFX& d = canvasReady ? static_cast<lgfx::LovyanGFX&>(canvas)
+                                    : static_cast<lgfx::LovyanGFX&>(gfx);
+  if (!canvasReady) gfx.startWrite();
 
-  // Current fraction of "full" - drives both the ring fill and the
-  // range figure's colour. Using SOC% here (0-100), not range, since
-  // SOC% is the BMS-trusted figure (see master branch changelog v13/v14).
+  d.fillScreen(TFT_BLACK);
+
+  // haveSoc/haveGids track whether each CAN message has actually been
+  // seen since boot - used to avoid colouring/labelling the gauge as if
+  // real data were present (e.g. false "0% = red") before it has.
+  bool haveSoc  = (rawSoc  != 0);
+  bool haveGids = (rawGids != 0);
+
   float frac = constrain(SocPct / 100.0F, 0.0F, 1.0F);
-  int litSegments = (int)round(frac * GAUGE_SEGMENTS);
+  int litSegments = haveSoc ? (int)round(frac * GAUGE_SEGMENTS) : 0;
 
   // --- 20-segment colour ring, 7 o'clock -> clockwise -> 5 o'clock ---
   float segSweep = (float)GAUGE_SWEEP_DEG / GAUGE_SEGMENTS;
@@ -424,86 +490,108 @@ void drawGauge() {
     float segFrac = (i + 0.5F) / GAUGE_SEGMENTS;  // colour sampled at segment centre
     GradColor c = gradientColor(segFrac);
     uint32_t color = (i < litSegments)
-      ? gfx.color888(c.r, c.g, c.b)
-      : gfx.color888(30, 30, 30);   // unlit segments - dim grey background
+      ? d.color888(c.r, c.g, c.b)
+      : d.color888(30, 30, 30);   // unlit segments - dim grey background
 
     float a0 = ANGLE_OFFSET_DEG + GAUGE_START_DEG + i * segSweep + (GAUGE_GAP_DEG / 2.0F);
     float a1 = ANGLE_OFFSET_DEG + GAUGE_START_DEG + (i + 1) * segSweep - (GAUGE_GAP_DEG / 2.0F);
     // NOTE: fillArc angle convention assumed 0 deg = 12 o'clock, clockwise.
     // Verify on hardware - see TODO #1 at top of file.
-    gfx.fillArc(GAUGE_CX, GAUGE_CY, GAUGE_R0, GAUGE_R1, a0, a1, color);
+    d.fillArc(GAUGE_CX, GAUGE_CY, GAUGE_R0, GAUGE_R1, a0, a1, color);
   }
 
   // --- Range figure - large, dead centre, coloured on same gradient ---
   // Layout: [icon]  157  km   - grouped and centred as a whole.
-  GradColor rangeColor = gradientColor(frac);
-  uint32_t rangeColor888 = gfx.color888(rangeColor.r, rangeColor.g, rangeColor.b);
+  // Colour: neutral grey (not the gradient) until real SOC data has been
+  // seen, so "no data yet" can never be mistaken for "0% = red".
+  GradColor rangeColor = haveSoc ? gradientColor(frac) : GradColor{110, 110, 110};
+  uint32_t rangeColor888 = d.color888(rangeColor.r, rangeColor.g, rangeColor.b);
+
   char rangeBuf[8];
-  if (rawGids != 0) {
-    snprintf(rangeBuf, sizeof(rangeBuf), "%d", range);
-  } else {
-    snprintf(rangeBuf, sizeof(rangeBuf), "---");
-  }
+  snprintf(rangeBuf, sizeof(rangeBuf), "%d", range);
 
-  gfx.setFont(&fonts::Font7);   // 7-seg style numeral font
-  gfx.setTextSize(RANGE_FONT_SCALE);
-  int numW = gfx.textWidth(rangeBuf);
+  d.setFont(&fonts::Font7);   // 7-seg style numeral font
+  d.setTextSize(RANGE_FONT_SCALE);
+  // Fixed reference width ("888") rather than the live string's width -
+  // Font7 has no glyph for '-' (a "---" placeholder rendered as blank
+  // and threw the layout width to ~0), and a fixed slot also stops the
+  // whole icon/number/km group shifting sideways as digit count changes.
+  int numW = d.textWidth("888");
 
-  gfx.setFont(&fonts::Font4);
-  gfx.setTextSize(1);
-  int kmCharW = max(gfx.textWidth("k"), gfx.textWidth("m"));
-  int kmLineH = gfx.fontHeight();
+  d.setFont(&fonts::Font4);
+  d.setTextSize(1);
+  int kmCharW = max(d.textWidth("k"), d.textWidth("m"));
+  int kmLineH = d.fontHeight();
 
   const int iconGap = 6;
   int totalW = ICON_W + iconGap + numW + iconGap + kmCharW;
   int startX = GAUGE_CX - totalW / 2;
   int centreY = GAUGE_CY + 6;
 
-  drawRangeIcon(startX + ICON_W / 2, centreY, rangeColor888);
+  drawRangeIcon(d, startX + ICON_W / 2, centreY, rangeColor888);
 
-  gfx.setFont(&fonts::Font7);
-  gfx.setTextSize(RANGE_FONT_SCALE);
-  gfx.setTextDatum(lgfx::middle_left);
-  gfx.setTextColor(rangeColor888);
-  gfx.drawString(rangeBuf, startX + ICON_W + iconGap, centreY);
+  if (haveGids) {
+    d.setFont(&fonts::Font7);
+    d.setTextSize(RANGE_FONT_SCALE);
+    d.setTextDatum(lgfx::middle_left);
+    d.setTextColor(rangeColor888);
+    d.drawString(rangeBuf, startX + ICON_W + iconGap, centreY);
+  } else {
+    // No GIDS message seen yet - draw a graphical dash placeholder
+    // (guaranteed to render regardless of font glyph coverage) instead
+    // of leaving the slot blank.
+    int dashY = centreY;
+    int dashH = 6;
+    int dashGap = 8;
+    int dashW = (numW - dashGap * 2) / 3;
+    int dashX = startX + ICON_W + iconGap;
+    for (int dashIdx = 0; dashIdx < 3; dashIdx++) {
+      d.fillRoundRect(dashX + dashIdx * (dashW + dashGap), dashY - dashH / 2,
+                      dashW, dashH, 2, rangeColor888);
+    }
+  }
 
   // "km" stacked vertically (k above m) rather than side-by-side, so the
   // label uses one character's width instead of two.
-  gfx.setFont(&fonts::Font4);
-  gfx.setTextSize(1);
-  gfx.setTextDatum(lgfx::middle_center);
-  gfx.setTextColor(TFT_WHITE);
+  d.setFont(&fonts::Font4);
+  d.setTextSize(1);
+  d.setTextDatum(lgfx::middle_center);
+  d.setTextColor(TFT_WHITE);
   int kmX = startX + ICON_W + iconGap + numW + iconGap + kmCharW / 2;
-  gfx.drawString("k", kmX, centreY - kmLineH / 2 + 1);
-  gfx.drawString("m", kmX, centreY + kmLineH / 2 - 1);
+  d.drawString("k", kmX, centreY - kmLineH / 2 + 1);
+  d.drawString("m", kmX, centreY + kmLineH / 2 - 1);
 
-  gfx.setTextDatum(lgfx::middle_center);
+  d.setTextDatum(lgfx::middle_center);
 
   // --- kWh figure - smaller font, centred above the range figure ---
-  gfx.setFont(&fonts::Font4);
-  gfx.setTextSize(1);
-  gfx.setTextColor(TFT_WHITE);
+  d.setFont(&fonts::Font4);
+  d.setTextSize(1);
+  d.setTextColor(TFT_WHITE);
   char kwhBuf[10];
-  if (rawGids != 0) {
+  if (haveGids) {
     snprintf(kwhBuf, sizeof(kwhBuf), "%.1f kWh", kWh);
   } else {
     snprintf(kwhBuf, sizeof(kwhBuf), "--.- kWh");
   }
-  gfx.drawString(kwhBuf, GAUGE_CX, GAUGE_CY - 46);
+  d.drawString(kwhBuf, GAUGE_CX, GAUGE_CY - 46);
 
   // --- SOC% figure - smaller font, centred at the bottom ---
-  gfx.setFont(&fonts::Font4);
-  gfx.setTextSize(1);
-  gfx.setTextColor(TFT_WHITE);
+  d.setFont(&fonts::Font4);
+  d.setTextSize(1);
+  d.setTextColor(TFT_WHITE);
   char socBuf[8];
-  if (rawSoc != 0) {
+  if (haveSoc) {
     snprintf(socBuf, sizeof(socBuf), "%.0f%%", SocPct);
   } else {
     snprintf(socBuf, sizeof(socBuf), "--%%");
   }
-  gfx.drawString(socBuf, GAUGE_CX, GAUGE_CY + 90);
+  d.drawString(socBuf, GAUGE_CX, GAUGE_CY + 90);
 
-  gfx.endWrite();
+  if (canvasReady) {
+    canvas.pushSprite(0, 0);
+  } else {
+    gfx.endWrite();
+  }
 }
 
 // ============================================================
@@ -513,6 +601,12 @@ void initWifi() {
   WiFi.softAP(WIFI_SSID, WIFI_PASSWORD);
   Serial.printf("WiFi AP started: SSID=%s IP=%s\n",
                 WIFI_SSID, WiFi.softAPIP().toString().c_str());
+
+  // Captive portal: catch every DNS query and answer with our own IP, so
+  // phones/laptops connecting to the AP auto-prompt "Sign in to network"
+  // and land on the config page directly - no reliance on mDNS, which is
+  // unreliable on Android in particular.
+  dnsServer.start(53, "*", WiFi.softAPIP());
 
   if (MDNS.begin("espleafsoc")) {
     Serial.println("mDNS started: http://espleafsoc.local");
@@ -592,6 +686,36 @@ void initWifi() {
     request->redirect("/");
   });
 
+  // Captive-portal detection endpoints - each OS probes a specific URL to
+  // decide whether a "Sign in to network" popup is needed. Redirecting all
+  // of them to our own page is what actually triggers that popup.
+  server.on("/generate_204", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");   // Android
+  });
+  server.on("/gen_204", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");   // Android (older)
+  });
+  server.on("/hotspot-detect.html", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");   // iOS / macOS
+  });
+  server.on("/library/test/success.html", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");   // older iOS
+  });
+  server.on("/connecttest.txt", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");   // Windows
+  });
+  server.on("/ncsi.txt", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");   // Windows NCSI
+  });
+  server.on("/success.txt", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");   // Firefox
+  });
+  // Anything else unmatched (other OS variants, favicon requests, etc.) -
+  // send it to the config page too, rather than a bare 404.
+  server.onNotFound([](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");
+  });
+
   server.begin();
   wifiActive = true;
   wifiStartTime = millis();
@@ -599,6 +723,7 @@ void initWifi() {
 
 void stopWifi() {
   server.end();
+  dnsServer.stop();
   WiFi.softAPdisconnect(true);
   wifiActive = false;
   Serial.println("WiFi portal closed (timeout, no clients)");
