@@ -10,6 +10,22 @@ This build also supports ZE0s that have been retrofitted with larger aftermarket
 
 ---
 
+## Display options — two branches, two different screens
+
+This repo now has two display options, on separate branches. Both run on the same T-CAN485 hardware and read the same CAN data — the only difference is the physical display module and how it's laid out.
+
+| Branch | Display | Best for |
+|---|---|---|
+| [`master`](https://github.com/Mozzie-AU/ESPLeafSOC) | 1.3" 128×64 monochrome OLED (SH1106/SSD1306), 4 pages cycled by the web portal | Compact, low-power, drop-in replacement for Paul Kennett's original OLED-based install |
+| [`round-full-colour-TFT-display`](https://github.com/Mozzie-AU/ESPLeafSOC/tree/round-full-colour-TFT-display) | 1.28" 240×240 round colour TFT (GC9A01), single always-on gauge layout | A single-glance colour gauge — 20-segment colour ring (SOC%), large range figure, kWh and SOC% readouts, PWM-dimmable backlight |
+
+The rest of this README documents the `master`/OLED branch, since that's the original, more established display option. If you have the round GC9A01 panel instead, switch to the `round-full-colour-TFT-display` branch — wiring, setup, and the web portal are broadly the same (same WiFi captive portal, same km/kWh and rotation settings), but the display pin-out, layout, and a couple of branch-only features (SD card debug logging, an aqua-blue gauge colour scheme) are specific to that branch. See [`CHANGELOG.md`](./CHANGELOG.md) for the history of both.
+
+![Round GC9A01 display in dash](./Images/ESPLeafSOC-Display-Round.jpg)
+*The `round-full-colour-TFT-display` branch's gauge, dash-mounted — 20-segment colour ring, range figure with fuel-pump icon, kWh above, SOC% below.*
+
+---
+
 ## What's different from Paul's original
 
 - **ESP32 instead of Arduino Nano** — native CAN controller, WiFi and Bluetooth built in, far more memory and processing headroom
@@ -18,6 +34,7 @@ This build also supports ZE0s that have been retrofitted with larger aftermarket
 - **Battery State of Health (SoH%)** available as a diagnostic figure, decoded from the same CAN message used for GIDS (`0x5BC`) — credit to [dalathegreat](https://github.com/dalathegreat/leaf_can_bus_messages) for documenting this
 - **OLED driver chip (SH1106/SSD1306) selectable from the web portal** — no recompiling to support a different display module
 - **A status LED** that pulses blue while booting/configuring, smoothly shifts green→red based on how fresh the CAN data is, and flashes white when you save a setting
+- **Captive portal WiFi setup** — connecting to the `ESPLeafSOC` network auto-prompts a "Sign in to network" popup on your phone or laptop, so the setup page opens automatically without needing to know the URL or rely on mDNS (which is unreliable on some Android phones)
 
 ---
 
@@ -104,7 +121,7 @@ VDD     GND
 1. Power up the device (plug into the Leaf's OBD2 port, or use USB-C on the bench for testing).
 2. The OLED will show a splash screen, then settle on whichever display page was last selected.
 3. On your phone or laptop, connect to the WiFi network **`ESPLeafSOC`** (password: `leafsoc1`).
-4. Open a browser to **`http://espleafsoc.local`** (or `http://192.168.4.1` if mDNS doesn't resolve on your device — this is common on some Android phones).
+4. Your device should automatically prompt you to "Sign in to network" and open the setup page for you (this is the captive portal — same mechanism as a café or hotel WiFi login page). If it doesn't pop up, open a browser to **`http://192.168.4.1`** directly, or try **`http://espleafsoc.local`**.
 5. You'll see two tabs: **Setup** and **Diags**.
 
 The WiFi portal stays open for 60 seconds after you last interact with it, then switches off automatically to save power. It reopens every time the device boots.
