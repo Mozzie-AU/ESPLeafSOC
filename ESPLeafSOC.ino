@@ -186,6 +186,13 @@
 //   v1.0 - First public release. Functionally identical to v23 - this version
 //          bump exists purely to mark the v01-v23 development series as
 //          complete and draw a clean line for the GitHub release.
+//   v1.1 - Captive portal added (ported from the round-full-colour-TFT-display
+//          branch): DNSServer answers all AP-mode DNS queries with our own IP,
+//          and the standard OS probe URLs (Android/iOS/macOS/Windows/Firefox)
+//          are redirected too - this is what triggers the automatic "Sign in
+//          to network" popup, so the portal is reachable without relying on
+//          mDNS (unreliable on Android in particular). No functional changes
+//          to display pages, CAN handling, or settings.
 
 // ============================================================
 // TODO:
@@ -201,6 +208,7 @@
 #include <SPI.h>
 #include <FastLED.h>
 #include "driver/twai.h"
+#include <DNSServer.h>
 #include "battery_large.h"
 #include "battery_solid.h"
 #include "battery_small.h"
@@ -343,6 +351,11 @@ unsigned long testLastUpdate = 0;      // rate limit test mode display updates
 // Web server
 // ------------------------------------------------------------
 AsyncWebServer server(80);
+DNSServer dnsServer;   // catches all DNS queries in AP mode and redirects
+                       // them to our own IP - triggers the OS's automatic
+                       // "Sign in to network" captive-portal popup, so the
+                       // portal is reachable without relying on mDNS
+                       // (unreliable on Android in particular).
 bool wifiActive = false;
 unsigned long wifiStartTime = 0;
 
@@ -418,6 +431,7 @@ void setup() {
 void loop() {
   // Close WiFi portal after timeout - but only when no clients connected
   if (wifiActive) {
+    dnsServer.processNextRequest();
     if (WiFi.softAPgetStationNum() > 0) {
       // Client connected - reset timeout
       wifiStartTime = millis();
@@ -561,6 +575,12 @@ void initWifi() {
   WiFi.softAP(WIFI_SSID, WIFI_PASSWORD);
   Serial.printf("WiFi AP started: SSID=%s IP=%s\n",
                 WIFI_SSID, WiFi.softAPIP().toString().c_str());
+
+  // Captive portal: catch every DNS query and answer with our own IP, so
+  // phones/laptops connecting to the AP auto-prompt "Sign in to network"
+  // and land on the config page directly - no reliance on mDNS, which is
+  // unreliable on Android in particular.
+  dnsServer.start(53, "*", WiFi.softAPIP());
 
   // Start mDNS - portal accessible at http://espleafsoc.local
   if (MDNS.begin("espleafsoc")) {
@@ -765,6 +785,36 @@ void initWifi() {
     request->send(200, "application/json", "{\"ok\":true}");
   });
 
+  // Captive-portal detection endpoints - each OS probes a specific URL to
+  // decide whether a "Sign in to network" popup is needed. Redirecting all
+  // of them to our own page is what actually triggers that popup.
+  server.on("/generate_204", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");   // Android
+  });
+  server.on("/gen_204", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");   // Android (older)
+  });
+  server.on("/hotspot-detect.html", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");   // iOS / macOS
+  });
+  server.on("/library/test/success.html", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");   // older iOS
+  });
+  server.on("/connecttest.txt", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");   // Windows
+  });
+  server.on("/ncsi.txt", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");   // Windows NCSI
+  });
+  server.on("/success.txt", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");   // Firefox
+  });
+  // Anything else unmatched (other OS variants, favicon requests, etc.) -
+  // send it to the config page too, rather than a bare 404.
+  server.onNotFound([](AsyncWebServerRequest* request) {
+    request->redirect("http://192.168.4.1/");
+  });
+
   server.begin();
   wifiActive = true;
   wifiStartTime = millis();
@@ -772,6 +822,7 @@ void initWifi() {
 
 void stopWifi() {
   server.end();
+  dnsServer.stop();
   MDNS.end();
   WiFi.softAPdisconnect(true);
   wifiActive = false;
