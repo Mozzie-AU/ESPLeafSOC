@@ -216,8 +216,8 @@
 // ------------------------------------------------------------
 // Version
 // ------------------------------------------------------------
-#define VERSION   "ESPLeafSOC v1.0"
-#define DATE      "June 2026"
+#define VERSION   "ESPLeafSOC v1.1"
+#define DATE      "July 2026"
 #define AUTHOR    "Mozzie-AU"
 
 // ------------------------------------------------------------
