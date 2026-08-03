@@ -87,6 +87,9 @@
 #include <FastLED.h>
 #include "driver/twai.h"
 #include <DNSServer.h>
+#include <SPI.h>
+#include <FS.h>
+#include <SD.h>
 
 // ------------------------------------------------------------
 // Version
@@ -105,6 +108,13 @@
 // TFT_BL_PIN now live in LGFX_GC9A01.h alongside the LGFX class itself
 #define WS2812_PIN      4
 #define WS2812_COUNT    1
+// SD card (TF slot), SPI - per LilyGO's official T-CAN485 pinout table.
+// Separate SPI peripheral (HSPI) to the display's (VSPI), so no bus
+// contention with the GC9A01 - see LGFX_GC9A01.h.
+#define SD_MISO_PIN     2
+#define SD_MOSI_PIN     15
+#define SD_SCLK_PIN     14
+#define SD_CS_PIN       13
 
 // ------------------------------------------------------------
 // CAN / Leaf constants (unchanged from master)
@@ -126,6 +136,7 @@
 #define NVS_KM_PER_KWH    "kmkwh"
 #define NVS_ROTATION      "rotation"
 #define NVS_BRIGHTNESS    "brightness"
+#define NVS_DEBUG_LOG     "dbglog"
 
 // ------------------------------------------------------------
 // LovyanGFX panel/bus configuration for GC9A01, 240x240 round
@@ -182,6 +193,21 @@ int      brightness      = 180;    // 0-255, IO12 PWM
 bool     displayNeedsUpdate = false;
 
 // ------------------------------------------------------------
+// SD card debug logging - separate SPI bus (HSPI) to the display's
+// (VSPI). Off by default; toggled from the web portal, persisted to
+// NVS. One CSV file per logging session (LOG0001.CSV, LOG0002.CSV, ...)
+// so sessions don't run together, throttled to once a second so it
+// can't fill the card or block the main loop for long on a slow write.
+// ------------------------------------------------------------
+SPIClass sdSPI(HSPI);
+bool     sdReady          = false;   // true once SD.begin() succeeds
+bool     debugLogEnabled  = false;   // loaded from NVS, toggled via portal
+File     logFile;
+char     logFileName[32]  = "";
+unsigned long lastLogWriteMs = 0;
+#define LOG_INTERVAL_MS 1000
+
+// ------------------------------------------------------------
 // Web server
 // ------------------------------------------------------------
 AsyncWebServer server(80);
@@ -207,6 +233,9 @@ unsigned long wifiStartTime = 0;
 #define ANGLE_OFFSET_DEG (-90.0F) // ring rotated 90deg anticlockwise vs text -
                                 // bump further if still rotationally offset
 #define RANGE_FONT_SCALE 1.2F   // range digits 20% larger than base Font7 size
+#define RANGE_COLOR_R 0         // static "aqua blue" for range digits/icon -
+#define RANGE_COLOR_G 190       // adjust here if the shade needs tuning once
+#define RANGE_COLOR_B 255       // seen on the physical panel
 
 // 6-stop gradient: red -> orange -> yellow -> blue -> green -> white
 // 5 bands across 20 segments = 4 segments per band, linearly blended
@@ -242,6 +271,10 @@ GradColor gradientColor(float frac) {
 // ------------------------------------------------------------
 void loadSettings();
 void saveSettings();
+void initSD();
+void startDebugLog();
+void stopDebugLog();
+void writeDebugLogRow();
 void initCAN();
 void initWifi();
 void stopWifi();
@@ -267,6 +300,11 @@ void setup() {
   digitalWrite(CAN_SE_PIN, LOW);
 
   loadSettings();
+
+  initSD();
+  if (debugLogEnabled) {
+    startDebugLog();   // no-ops safely if the card isn't present
+  }
 
   gfx.init();
   gfx.setRotation(displayRotation / 90);   // LovyanGFX: 0=0,1=90,2=180,3=270 deg
@@ -355,6 +393,8 @@ void loop() {
     rawSoc2  = rawSoc;
   }
 
+  writeDebugLogRow();
+
   updateLed();
 }
 
@@ -374,10 +414,13 @@ void loadSettings() {
   brightness = prefs.getInt(NVS_BRIGHTNESS, 180);
   if (brightness < 0 || brightness > 255) brightness = 180;
 
+  debugLogEnabled = prefs.getBool(NVS_DEBUG_LOG, false);
+
   prefs.end();
 
-  Serial.printf("Settings loaded: kmPerKwh=%.2f rotation=%d brightness=%d\n",
-                kmPerKwh, displayRotation, brightness);
+  Serial.printf("Settings loaded: kmPerKwh=%.2f rotation=%d brightness=%d "
+                "debugLog=%d\n",
+                kmPerKwh, displayRotation, brightness, debugLogEnabled);
 }
 
 void saveSettings() {
@@ -385,7 +428,17 @@ void saveSettings() {
   prefs.putFloat(NVS_KM_PER_KWH, kmPerKwh);
   prefs.putInt(NVS_ROTATION, displayRotation);
   prefs.putInt(NVS_BRIGHTNESS, brightness);
+  prefs.putBool(NVS_DEBUG_LOG, debugLogEnabled);
   prefs.end();
+
+  // Reconcile actual logging state to the (possibly just-changed) setting,
+  // rather than tracking a separate "was it on before" flag - idempotent,
+  // and handles the SD card being absent (logFile just stays closed).
+  if (debugLogEnabled && !logFile) {
+    startDebugLog();
+  } else if (!debugLogEnabled && logFile) {
+    stopDebugLog();
+  }
 
   gfx.setRotation(displayRotation / 90);
   gfx.setBrightness(brightness);
@@ -393,6 +446,76 @@ void saveSettings() {
   ledState = LED_SAVED;
   savedFlashStart = millis();
   Serial.println("Settings saved to NVS");
+}
+
+// ============================================================
+// SD CARD - debug logging (separate SPI bus to the display, see
+// SD_*_PIN defines above)
+// ============================================================
+void initSD() {
+  sdSPI.begin(SD_SCLK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
+  sdReady = SD.begin(SD_CS_PIN, sdSPI);
+  if (sdReady) {
+    Serial.printf("SD card ready: %llu MB total, %llu MB used\n",
+                  SD.totalBytes() / (1024ULL * 1024ULL),
+                  SD.usedBytes()  / (1024ULL * 1024ULL));
+  } else {
+    Serial.println("SD card not found/not readable - debug logging "
+                    "unavailable this boot (card absent is fine if you "
+                    "don't have one in yet).");
+  }
+}
+
+// Finds the next unused LOG####.CSV name so each logging session gets
+// its own file rather than sessions running together in one growing log.
+void findNextLogFileName() {
+  for (int i = 1; i <= 9999; i++) {
+    snprintf(logFileName, sizeof(logFileName), "/LOG%04d.CSV", i);
+    if (!SD.exists(logFileName)) return;
+  }
+  // Fell through 9999 files (very unlikely) - overwrite the last one
+  // rather than refuse to log at all.
+  snprintf(logFileName, sizeof(logFileName), "/LOG9999.CSV");
+}
+
+void startDebugLog() {
+  if (!sdReady) {
+    Serial.println("Debug log requested but SD card is not ready - "
+                    "skipping (check the diagnostics page for SD status).");
+    return;
+  }
+  findNextLogFileName();
+  logFile = SD.open(logFileName, FILE_WRITE);
+  if (!logFile) {
+    Serial.printf("Debug log: failed to open %s for writing\n", logFileName);
+    return;
+  }
+  logFile.println("millis,rawGids,rawSoc,socPct,kWh,range,rawSoh,"
+                   "canAgeMs,freeHeap,canvasReady,wifiActive");
+  logFile.flush();
+  lastLogWriteMs = millis();
+  Serial.printf("Debug log started: %s\n", logFileName);
+}
+
+void stopDebugLog() {
+  if (logFile) {
+    logFile.close();
+    Serial.printf("Debug log closed: %s\n", logFileName);
+  }
+}
+
+void writeDebugLogRow() {
+  if (!debugLogEnabled || !sdReady || !logFile) return;
+  if (millis() - lastLogWriteMs < LOG_INTERVAL_MS) return;
+  lastLogWriteMs = millis();
+
+  unsigned long canAge = (lastCanRxTime == 0) ? 0 : (millis() - lastCanRxTime);
+  logFile.printf("%lu,%u,%u,%.1f,%.1f,%d,%u,%lu,%u,%d,%d\n",
+                 millis(), rawGids, rawSoc, SocPct, kWh, range, rawSoh,
+                 canAge, ESP.getFreeHeap(), (int)canvasReady, (int)wifiActive);
+  logFile.flush();   // flush (not close) after every row - survives a
+                      // sudden power loss without the cost of reopening
+                      // the file each time
 }
 
 // ============================================================
@@ -500,12 +623,12 @@ void drawGauge() {
     d.fillArc(GAUGE_CX, GAUGE_CY, GAUGE_R0, GAUGE_R1, a0, a1, color);
   }
 
-  // --- Range figure - large, dead centre, coloured on same gradient ---
+  // --- Range figure - large, dead centre ---
   // Layout: [icon]  157  km   - grouped and centred as a whole.
-  // Colour: neutral grey (not the gradient) until real SOC data has been
-  // seen, so "no data yet" can never be mistaken for "0% = red".
-  GradColor rangeColor = haveSoc ? gradientColor(frac) : GradColor{110, 110, 110};
-  uint32_t rangeColor888 = d.color888(rangeColor.r, rangeColor.g, rangeColor.b);
+  // Range figure + icon are a static "aqua blue" (was white, then a
+  // gradient) - white wasn't the look wanted either way; the ring
+  // segments below keep their own colour gradient regardless.
+  uint32_t rangeColor888 = d.color888(RANGE_COLOR_R, RANGE_COLOR_G, RANGE_COLOR_B);
 
   char rangeBuf[8];
   snprintf(rangeBuf, sizeof(rangeBuf), "%d", range);
@@ -652,6 +775,13 @@ void initWifi() {
       "<label>Backlight brightness (" + String(brightness) + ")</label>"
       "<input type='range' name='brightness' min='0' max='255' value='" + String(brightness) + "'>"
 
+      "<label style='display:flex;align-items:center;gap:8px;margin-top:16px'>"
+      "<input type='checkbox' name='dbglog' value='1' style='width:auto'"
+      + String(debugLogEnabled ? " checked" : "") + "> Enable SD debug log</label>"
+      "<div class='info'>Logs one row/second (timestamp, GIDS, SOC%, kWh, "
+      "range, CAN age, free heap) to a new LOG####.CSV file on the SD "
+      "card each time it's turned on.</div>"
+
       "<input type='submit' value='Save'>"
       "</form>"
 
@@ -665,6 +795,15 @@ void initWifi() {
       "<tr><td>Range (km)</td><td class='val'>" + String(range) + "</td></tr>"
       "<tr><td>CAN age (ms)</td><td class='val'>" +
         String(lastCanRxTime == 0 ? 0 : millis() - lastCanRxTime) + "</td></tr>"
+      "<tr><td>SD card</td><td class='val'>" +
+        String(sdReady ? "Ready" : "Not found") + "</td></tr>" +
+      (sdReady ?
+        "<tr><td>SD free space</td><td class='val'>" +
+          String((SD.totalBytes() - SD.usedBytes()) / (1024ULL * 1024ULL)) +
+          " MB</td></tr>"
+        : "") +
+      "<tr><td>Debug log</td><td class='val'>" +
+        String(logFile ? logFileName : "Off") + "</td></tr>"
       "</table>"
 
       "</body></html>";
@@ -681,6 +820,9 @@ void initWifi() {
     if (request->hasParam("brightness", true)) {
       brightness = request->getParam("brightness", true)->value().toInt();
     }
+    // Checkbox: present in the POST body only when checked, so its
+    // absence means "off" rather than "unchanged" - always set it.
+    debugLogEnabled = request->hasParam("dbglog", true);
     saveSettings();
     displayNeedsUpdate = true;
     request->redirect("/");
