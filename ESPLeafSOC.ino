@@ -656,9 +656,9 @@ void drawGauge() {
   if (haveGids) {
     d.setFont(&fonts::Font7);
     d.setTextSize(RANGE_FONT_SCALE);
-    d.setTextDatum(lgfx::middle_left);
+    d.setTextDatum(lgfx::middle_right);
     d.setTextColor(rangeColor888);
-    d.drawString(rangeBuf, startX + ICON_W + iconGap, centreY);
+    d.drawString(rangeBuf, startX + ICON_W + iconGap + numW, centreY);
   } else {
     // No GIDS message seen yet - draw a graphical dash placeholder
     // (guaranteed to render regardless of font glyph coverage) instead
